@@ -206,6 +206,87 @@ def flash_attention_fwd(
                     S.vsts(O_ub[i, c], updated, rescale_mask, "NORM_B32")
 
     @T.macro
+    def kv_query_lanes(
+        kv,
+        Q_shared,
+        K,
+        V,
+        K_shared,
+        V_shared,
+        P_shared,
+        k_l0a,
+        q_l0b,
+        pv_a_l0,
+        pv_b_l0,
+        qk_acc_l0c,
+        pv_acc_l0c,
+        S_ub,
+        P_nz_ub,
+        O_tmp_ub,
+        O_ub,
+        m_ub,
+        l_ub,
+        alpha_ub,
+    ):
+        T.copy(K[kv * BC : (kv + 1) * BC, 0:D], K_shared)
+        T.copy(K_shared, k_l0a)
+        T.copy(Q_shared, q_l0b)
+        T.gemm(k_l0a, q_l0b, qk_acc_l0c, transpose_B=True, clear_accum=True)
+        T.dual_copy(qk_acc_l0c, S_ub)
+
+        with T.SimdVF(latency=1000):
+            mask = S.pset(32, "PAT_ALL")
+            previous_max = S.vld(m_ub[0], "NORM")
+            packed_mask = S.pset(16, "PAT_VL64")
+            probability_ptr = S.make_ubuf_ptr(T.access_ptr(P_nz_ub[0, 0], "w", BC + 1, ROWS), "bfloat16")
+            maximum = S.alloc_local((4,), accum_dtype)
+            for i in T.unroll(4, explicit=True):
+                maximum[i] = S.vdup(-T.infinity(accum_dtype), accum_dtype, mask)
+            for j in range(0, BC, 4):
+                for i in T.unroll(4, explicit=True):
+                    score = S.vld(S_ub[j + i, 0], "NORM")
+                    maximum[i] = S.vmax(maximum[i], score, mask)
+            maximum01 = S.vmax(maximum[0], maximum[1], mask)
+            maximum23 = S.vmax(maximum[2], maximum[3], mask)
+            scaled_max = S.vmuls(S.vmax(maximum01, maximum23, mask), T.float32(scale), mask)
+            next_max = S.vmax(previous_max, scaled_max, mask)
+            alpha = S.vexpdif(previous_max, next_max, mask)
+            S.vsts(m_ub[0], next_max, mask, "NORM_B32")
+            S.vsts(alpha_ub[0], alpha, mask, "NORM_B32")
+            sums = S.alloc_local((4,), accum_dtype)
+            for i in T.unroll(4, explicit=True):
+                sums[i] = S.vdup(T.float32(0), accum_dtype, mask)
+            for j in range(0, BC, 4):
+                for i in T.unroll(4, explicit=True):
+                    value = S.vmuls(S.vld(S_ub[j + i, 0], "NORM"), T.float32(scale), mask)
+                    probability = S.vexpdif(value, next_max, mask)
+                    sums[i] = S.vadd(sums[i], probability, mask)
+                    cast = S.vcvt(probability, "bfloat16", mask, part=0)
+                    packed_bits = S.vpack(T.reinterpret(cast, "uint32x64"), part=0)
+                    probability_ptr = S.vsstb(
+                        T.reinterpret(packed_bits, "bfloat16x128"),
+                        probability_ptr,
+                        T.int32(BC + 1 << 16 | 1),
+                        packed_mask,
+                        update=True,
+                    )
+            sum01 = S.vadd(sums[0], sums[1], mask)
+            sum23 = S.vadd(sums[2], sums[3], mask)
+            block_sum = S.vadd(sum01, sum23, mask)
+            denominator = S.alloc_var(accum_dtype)
+            denominator = S.vld(l_ub[0], "NORM")
+            S.vmadd(denominator, alpha, block_sum, mask)
+            S.vsts(l_ub[0], denominator, mask, "NORM_B32")
+
+        T.dual_copy(P_nz_ub[0:BC, 0:ROWS], P_shared)
+        T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared)
+        T.copy(P_shared, pv_a_l0)
+        T.copy(V_shared, pv_b_l0)
+        T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_A=True, clear_accum=True)
+        T.dual_copy(pv_acc_l0c, O_tmp_ub)
+        accumulate_output(O_tmp_ub, O_ub, alpha_ub)
+
+    @T.macro
     def kv_auto(
         kv,
         K,
@@ -230,11 +311,11 @@ def flash_attention_fwd(
         old_m_ub,
         row_sum_ub,
     ):
-        qk(kv, K, Q_shared, K_shared, qk_a_l0, qk_b_l0, qk_acc_l0c, S_ub)
-        softmax(S_ub, P_nz_ub, m_ub, l_ub, alpha_ub, old_m_ub, row_sum_ub)
-        pack_p(P_nz_ub, P_shared)
-        pv(kv, V, P_shared, V_shared, pv_a_l0, pv_b_l0, pv_acc_l0c, O_tmp_ub)
-        accumulate_output(O_tmp_ub, O_ub, alpha_ub)
+        kv_query_lanes(
+            kv, Q_shared, K, V, K_shared, V_shared, P_shared,
+            qk_a_l0, qk_b_l0, pv_a_l0, pv_b_l0, qk_acc_l0c, pv_acc_l0c,
+            S_ub, P_nz_ub, O_tmp_ub, O_ub, m_ub, l_ub, alpha_ub,
+        )
 
     @T.macro
     def kv_manual(
@@ -354,18 +435,18 @@ def flash_attention_fwd(
             with T.Kernel(NUM_BLOCKS) as bx:
                 Q_shared = T.alloc_l1((BR, D), dtype)
                 K_shared = T.alloc_l1((BC, D), dtype)
-                V_shared = T.alloc_l1((D, BC), dtype)
-                P_shared = T.alloc_l1((BR, BC), dtype)
+                V_shared = T.alloc_l1((BC, D), dtype)
+                P_shared = T.alloc_l1((BC, BR), dtype)
 
-                qk_a_l0 = T.alloc_l0a((BR, D), dtype)
-                qk_b_l0 = T.alloc_l0b((BC, D), dtype)
-                pv_a_l0 = T.alloc_l0a((BR, BC), dtype)
-                pv_b_l0 = T.alloc_l0b((D, BC), dtype)
-                qk_acc_l0c = T.alloc_l0c((BR, BC), accum_dtype)
+                qk_a_l0 = T.alloc_l0a((BC, D), dtype)
+                qk_b_l0 = T.alloc_l0b((BR, D), dtype)
+                pv_a_l0 = T.alloc_l0a((BC, BR), dtype)
+                pv_b_l0 = T.alloc_l0b((BC, D), dtype)
+                qk_acc_l0c = T.alloc_l0c((BC, BR), accum_dtype)
                 pv_acc_l0c = T.alloc_l0c((BR, D), accum_dtype)
 
-                S_ub = T.alloc_shared((ROWS, BC), accum_dtype)
-                P_nz_ub = T.alloc_shared((ROWS + 1, BC), dtype)
+                S_ub = T.alloc_shared((BC, ROWS), accum_dtype)
+                P_nz_ub = T.alloc_shared((BC + 1, ROWS), dtype)
                 T.annotate_layout({P_nz_ub: make_ascend_compact_nz_layout(P_nz_ub)})
                 O_tmp_ub = T.alloc_shared((ROWS, D), accum_dtype)
                 O_ub = T.alloc_shared((ROWS, D), accum_dtype)
@@ -448,18 +529,18 @@ def flash_attention_fwd(
         with T.Kernel(NUM_BLOCKS) as bx:
             Q_shared = T.alloc_l1((BR, D), dtype)
             K_shared = T.alloc_l1((BC, D), dtype)
-            V_shared = T.alloc_l1((D, BC), dtype)
-            P_shared = T.alloc_l1((BR, BC), dtype)
+            V_shared = T.alloc_l1((BC, D), dtype)
+            P_shared = T.alloc_l1((BC, BR), dtype)
 
-            qk_a_l0 = T.alloc_l0a((BR, D), dtype)
-            qk_b_l0 = T.alloc_l0b((BC, D), dtype)
-            pv_a_l0 = T.alloc_l0a((BR, BC), dtype)
-            pv_b_l0 = T.alloc_l0b((D, BC), dtype)
-            qk_acc_l0c = T.alloc_l0c((BR, BC), accum_dtype)
+            qk_a_l0 = T.alloc_l0a((BC, D), dtype)
+            qk_b_l0 = T.alloc_l0b((BR, D), dtype)
+            pv_a_l0 = T.alloc_l0a((BC, BR), dtype)
+            pv_b_l0 = T.alloc_l0b((BC, D), dtype)
+            qk_acc_l0c = T.alloc_l0c((BC, BR), accum_dtype)
             pv_acc_l0c = T.alloc_l0c((BR, D), accum_dtype)
 
-            S_ub = T.alloc_shared((ROWS, BC), accum_dtype)
-            P_nz_ub = T.alloc_shared((ROWS + 1, BC), dtype)
+            S_ub = T.alloc_shared((BC, ROWS), accum_dtype)
+            P_nz_ub = T.alloc_shared((BC + 1, ROWS), dtype)
             T.annotate_layout({P_nz_ub: make_ascend_compact_nz_layout(P_nz_ub)})
             O_tmp_ub = T.alloc_shared((ROWS, D), accum_dtype)
             O_ub = T.alloc_shared((ROWS, D), accum_dtype)
