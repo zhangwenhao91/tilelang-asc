@@ -42,6 +42,7 @@ def flash_attention_fwd(
     tiling=None,
     manual_schedule=False,
     return_lse=False,
+    split_kv=False,
 ):
     tiling = tiling or FwdTiling()
 
@@ -75,10 +76,11 @@ def flash_attention_fwd(
         NUM_BLOCKS = NUM_M_TILES
         M_TILES_PER_BLOCK = 1
     else:
-        assert isinstance(q_len, int), "Explicit num_blocks requires a static q_len."
         NUM_BLOCKS = num_blocks
         assert NUM_BLOCKS > 0
-        assert NUM_M_TILES % NUM_BLOCKS == 0, "M tiles must divide evenly across cores."
+        if not split_kv:
+            assert isinstance(q_len, int), "Explicit num_blocks requires a static q_len."
+            assert NUM_M_TILES % NUM_BLOCKS == 0, "M tiles must divide evenly across cores."
         M_TILES_PER_BLOCK = NUM_M_TILES // NUM_BLOCKS
 
     is_cast_out = out_dtype != accum_dtype
@@ -340,7 +342,7 @@ def flash_attention_fwd(
 
     kv_step = kv_manual if manual_schedule else kv_auto
 
-    if not return_lse:
+    if not return_lse and not split_kv:
 
         @T.prim_func
         def main(
@@ -432,13 +434,16 @@ def flash_attention_fwd(
 
         return main
 
+    total_tasks = NUM_M_TILES * NUM_KV_BLOCKS
+    output_rows = (NUM_M_TILES + NUM_BLOCKS - 1) * BR if split_kv else q_len
+
     @T.prim_func
     def main_with_lse(
         Q: T.Buffer((q_len, D), dtype),
         K: T.Buffer((kv_len, D), dtype),
         V: T.Buffer((kv_len, D), dtype),
-        O: T.Buffer((q_len, D), out_dtype),
-        LSE: T.Buffer((q_len,), accum_dtype),
+        O: T.Buffer((output_rows, D), out_dtype),
+        LSE: T.Buffer((output_rows,), accum_dtype),
     ):
         with T.Kernel(NUM_BLOCKS) as bx:
             Q_shared = T.alloc_l1((BR, D), dtype)
@@ -476,20 +481,35 @@ def flash_attention_fwd(
                 }
             )
 
-            for local_mt in T.serial(M_TILES_PER_BLOCK):
-                mt = bx * M_TILES_PER_BLOCK + local_mt
+            if split_kv:
+                flat_begin = bx * total_tasks // NUM_BLOCKS
+                flat_end = (bx + 1) * total_tasks // NUM_BLOCKS
+                first_tile = flat_begin // NUM_KV_BLOCKS
+                tile_count = T.ceildiv(flat_end, NUM_KV_BLOCKS) - first_tile
+            else:
+                first_tile = bx * M_TILES_PER_BLOCK
+                tile_count = M_TILES_PER_BLOCK
+
+            for local_mt in T.serial(tile_count):
+                mt = first_tile + local_mt
+                if split_kv:
+                    kv_begin = T.max(flat_begin - mt * NUM_KV_BLOCKS, 0)
+                    kv_end = T.min(flat_end - mt * NUM_KV_BLOCKS, NUM_KV_BLOCKS)
+                else:
+                    kv_begin = 0
+                    kv_end = NUM_KV_BLOCKS
                 T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
 
                 init_m_l(m_ub, l_ub)
                 clear_O_ub(O_ub)
 
                 for kv in T.Pipelined(
-                    NUM_KV_BLOCKS,
+                    kv_end - kv_begin,
                     num_stages=PIPELINE_STAGES,
                     annotations={"enable_offset": True},
                 ):
                     kv_step(
-                        kv,
+                        kv_begin + kv,
                         K,
                         V,
                         Q_shared,
@@ -513,11 +533,12 @@ def flash_attention_fwd(
                         row_sum_ub,
                     )
 
-                store_lse(mt, LSE, m_ub, l_ub, row_sum_ub)
+                out_tile = mt + bx if split_kv else mt
+                store_lse(out_tile, LSE, m_ub, l_ub, row_sum_ub)
                 if is_cast_out:
                     O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
-                    finalize_cast(mt, O, O_ub, O_cast_ub, l_ub)
+                    finalize_cast(out_tile, O, O_ub, O_cast_ub, l_ub)
                 else:
-                    finalize_fp32(mt, O, O_ub, l_ub)
+                    finalize_fp32(out_tile, O, O_ub, l_ub)
 
     return main_with_lse
