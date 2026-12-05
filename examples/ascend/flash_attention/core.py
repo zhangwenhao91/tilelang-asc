@@ -231,8 +231,8 @@ def flash_attention_fwd(
         T.copy(K[kv * BC : (kv + 1) * BC, 0:D], K_shared)
         T.copy(K_shared, k_l0a)
         T.copy(Q_shared, q_l0b)
-        T.gemm(k_l0a, q_l0b, qk_acc_l0c, transpose_B=True, clear_accum=True)
-        T.dual_copy(qk_acc_l0c, S_ub)
+        T.gemm(k_l0a, q_l0b, qk_acc_l0c, transpose_B=True, clear_accum=True, unit_flag_ctrl=3)
+        T.dual_copy(qk_acc_l0c, S_ub, unit_flag_ctrl=3)
 
         with T.SimdVF(latency=1000):
             mask = S.pset(32, "PAT_ALL")
@@ -282,8 +282,8 @@ def flash_attention_fwd(
         T.copy(V[kv * BC : (kv + 1) * BC, 0:D], V_shared)
         T.copy(P_shared, pv_a_l0)
         T.copy(V_shared, pv_b_l0)
-        T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_A=True, clear_accum=True)
-        T.dual_copy(pv_acc_l0c, O_tmp_ub)
+        T.gemm(pv_a_l0, pv_b_l0, pv_acc_l0c, transpose_A=True, clear_accum=True, unit_flag_ctrl=3)
+        T.dual_copy(pv_acc_l0c, O_tmp_ub, unit_flag_ctrl=3)
         accumulate_output(O_tmp_ub, O_ub, alpha_ub)
 
     @T.macro
