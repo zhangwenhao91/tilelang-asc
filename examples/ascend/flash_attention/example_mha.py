@@ -106,7 +106,8 @@ def compile_mha(q_len=None, kv_len=None, *, num_blocks=None, num_stages=3):
         q_tiles = (Q.shape[0] + 127) // 128
         cores = num_blocks if num_blocks is not None else torch.npu.get_device_properties(Q.device.index).cube_core_num
         split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)
-        launch_cores = cores if split else None
+        even_static_grid = q_len is not None and q_tiles % cores == 0
+        launch_cores = cores if split or even_static_grid else None
         forward, merge = compile_path(launch_cores, split)
         if merge is None:
             return forward(Q, K, V)
