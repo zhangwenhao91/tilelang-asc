@@ -208,7 +208,6 @@ def flash_attention_fwd(
     @T.macro
     def kv_query_lanes(
         kv,
-        Q_shared,
         K,
         V,
         K_shared,
@@ -230,7 +229,6 @@ def flash_attention_fwd(
     ):
         T.copy(K[kv * BC : (kv + 1) * BC, 0:D], K_shared)
         T.copy(K_shared, k_l0a)
-        T.copy(Q_shared, q_l0b)
         T.gemm(k_l0a, q_l0b, qk_acc_l0c, transpose_B=True, clear_accum=True)
         T.dual_copy(qk_acc_l0c, S_ub)
 
@@ -312,7 +310,7 @@ def flash_attention_fwd(
         row_sum_ub,
     ):
         kv_query_lanes(
-            kv, Q_shared, K, V, K_shared, V_shared, P_shared,
+            kv, K, V, K_shared, V_shared, P_shared,
             qk_a_l0, qk_b_l0, pv_a_l0, pv_b_l0, qk_acc_l0c, pv_acc_l0c,
             S_ub, P_nz_ub, O_tmp_ub, O_ub, m_ub, l_ub, alpha_ub,
         )
@@ -471,6 +469,7 @@ def flash_attention_fwd(
                 for local_mt in T.serial(M_TILES_PER_BLOCK):
                     mt = bx * M_TILES_PER_BLOCK + local_mt
                     T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
+                    T.copy(Q_shared, qk_b_l0)
 
                     init_m_l(m_ub, l_ub)
                     clear_O_ub(O_ub)
@@ -580,6 +579,7 @@ def flash_attention_fwd(
                     kv_begin = 0
                     kv_end = NUM_KV_BLOCKS
                 T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
+                T.copy(Q_shared, qk_b_l0)
 
                 init_m_l(m_ub, l_ub)
                 clear_O_ub(O_ub)
