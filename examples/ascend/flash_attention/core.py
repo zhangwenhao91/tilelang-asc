@@ -457,11 +457,11 @@ def flash_attention_fwd(
                 row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
                 T.annotate_buffer_versions(
                     {
-                        K_shared: 3,
-                        V_shared: 3,
+                        K_shared: 2,
+                        V_shared: 2,
                         qk_acc_l0c: 2,
                         pv_acc_l0c: 2,
-                        S_ub: 3,
+                        S_ub: 2,
                         P_nz_ub: 2,
                         alpha_ub: 3,
                         O_tmp_ub: 2,
@@ -551,11 +551,11 @@ def flash_attention_fwd(
             row_sum_ub = T.alloc_shared((ROWS,), accum_dtype)
             T.annotate_buffer_versions(
                 {
-                    K_shared: 3,
-                    V_shared: 3,
+                    K_shared: 2,
+                    V_shared: 2,
                     qk_acc_l0c: 2,
                     pv_acc_l0c: 2,
-                    S_ub: 3,
+                    S_ub: 2,
                     P_nz_ub: 2,
                     alpha_ub: 3,
                     O_tmp_ub: 2,
