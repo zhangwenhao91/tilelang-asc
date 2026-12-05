@@ -11,7 +11,7 @@ import tilelang.ascend.language as T
 
 from tilelang.profiler import do_bench
 
-from core import FwdTiling, flash_attention_fwd
+from core_mha import FwdTiling, flash_attention_fwd
 
 
 def mha(D_val=128, SEQ_LEN=4096):
@@ -24,7 +24,6 @@ def mha(D_val=128, SEQ_LEN=4096):
         head_dim=D_val,
         out_dtype="float32",
         tiling=FwdTiling(num_stages=2),
-        query_lanes=True,
     )
 
 
@@ -98,7 +97,6 @@ def compile_mha(q_len=None, kv_len=None, *, num_blocks=None):
             out_dtype="float32",
             num_blocks=cores,
             tiling=FwdTiling(num_stages=2),
-            query_lanes=True,
             split_kv=split,
         )
         forward = tilelang.compile(program, out_idx=None if split else -1, pass_configs=pass_configs)
