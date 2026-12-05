@@ -566,7 +566,7 @@ def flash_attention_fwd(
                 flat_begin = bx * total_tasks // NUM_BLOCKS
                 flat_end = (bx + 1) * total_tasks // NUM_BLOCKS
                 first_tile = flat_begin // NUM_KV_BLOCKS
-                tile_count = T.ceildiv(flat_end, NUM_KV_BLOCKS) - first_tile
+                tile_count = T.ceildiv(T.ceildiv(total_tasks, NUM_BLOCKS), NUM_KV_BLOCKS) + 1
             else:
                 first_tile = bx * M_TILES_PER_BLOCK
                 tile_count = M_TILES_PER_BLOCK
@@ -579,47 +579,48 @@ def flash_attention_fwd(
                 else:
                     kv_begin = 0
                     kv_end = NUM_KV_BLOCKS
-                T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
+                if not split_kv or kv_begin < kv_end:
+                    T.copy(Q[mt * BR : (mt + 1) * BR, 0:D], Q_shared[0:BR, 0:D])
 
-                init_m_l(m_ub, l_ub)
-                clear_O_ub(O_ub)
+                    init_m_l(m_ub, l_ub)
+                    clear_O_ub(O_ub)
 
-                for kv in T.Pipelined(
-                    kv_end - kv_begin,
-                    num_stages=PIPELINE_STAGES,
-                    annotations={"enable_offset": True},
-                ):
-                    kv_step(
-                        kv_begin + kv,
-                        K,
-                        V,
-                        Q_shared,
-                        K_shared,
-                        V_shared,
-                        P_shared,
-                        qk_a_l0,
-                        qk_b_l0,
-                        pv_a_l0,
-                        pv_b_l0,
-                        qk_acc_l0c,
-                        pv_acc_l0c,
-                        S_ub,
-                        P_nz_ub,
-                        O_tmp_ub,
-                        O_ub,
-                        m_ub,
-                        l_ub,
-                        alpha_ub,
-                        old_m_ub,
-                        row_sum_ub,
-                    )
+                    for kv in T.Pipelined(
+                        kv_end - kv_begin,
+                        num_stages=PIPELINE_STAGES,
+                        annotations={"enable_offset": True},
+                    ):
+                        kv_step(
+                            kv_begin + kv,
+                            K,
+                            V,
+                            Q_shared,
+                            K_shared,
+                            V_shared,
+                            P_shared,
+                            qk_a_l0,
+                            qk_b_l0,
+                            pv_a_l0,
+                            pv_b_l0,
+                            qk_acc_l0c,
+                            pv_acc_l0c,
+                            S_ub,
+                            P_nz_ub,
+                            O_tmp_ub,
+                            O_ub,
+                            m_ub,
+                            l_ub,
+                            alpha_ub,
+                            old_m_ub,
+                            row_sum_ub,
+                        )
 
-                out_tile = mt + bx if split_kv else mt
-                store_lse(out_tile, LSE, m_ub, l_ub, row_sum_ub)
-                if is_cast_out:
-                    O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
-                    finalize_cast(out_tile, O, O_ub, O_cast_ub, l_ub)
-                else:
-                    finalize_fp32(out_tile, O, O_ub, l_ub)
+                    out_tile = mt + bx if split_kv else mt
+                    store_lse(out_tile, LSE, m_ub, l_ub, row_sum_ub)
+                    if is_cast_out:
+                        O_cast_ub = T.view(O_ub, (ROWS * 2, D), dtype=out_dtype)
+                        finalize_cast(out_tile, O, O_ub, O_cast_ub, l_ub)
+                    else:
+                        finalize_fp32(out_tile, O, O_ub, l_ub)
 
     return main_with_lse
