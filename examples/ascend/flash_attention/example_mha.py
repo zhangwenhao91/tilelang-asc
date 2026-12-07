@@ -2,7 +2,8 @@
 
 Online-softmax MHA: O = softmax(Q @ K^T / sqrt(d)) @ V
 
-The score GEMM computes K @ Q^T so SIMD softmax lanes span queries.
+The softmax writes probabilities directly in NZ layout so that the second
+GEMM can consume them without an intermediate ND-to-NZ conversion.
 """
 
 import tilelang
@@ -10,7 +11,7 @@ import tilelang.ascend.language as T
 
 from tilelang.profiler import do_bench
 
-from core import FwdTiling, flash_attention_fwd
+from core_mha import FwdTiling, flash_attention_fwd
 
 
 def mha(D_val=128, SEQ_LEN=4096):
@@ -23,7 +24,6 @@ def mha(D_val=128, SEQ_LEN=4096):
         head_dim=D_val,
         out_dtype="float32",
         tiling=FwdTiling(num_stages=2),
-        transpose_scores=True,
     )
 
 
@@ -97,7 +97,6 @@ def compile_mha(q_len=None, kv_len=None, *, num_blocks=None):
             out_dtype="float32",
             num_blocks=cores,
             tiling=FwdTiling(num_stages=2),
-            transpose_scores=True,
             split_kv=split,
         )
         forward = tilelang.compile(program, out_idx=None if split else -1, pass_configs=pass_configs)
@@ -105,10 +104,18 @@ def compile_mha(q_len=None, kv_len=None, *, num_blocks=None):
         return forward, merge
 
     def run(Q, K, V):
+        if (q_len is not None and Q.shape[0] != q_len) or (kv_len is not None and K.shape[0] != kv_len):
+            raise ValueError("Input lengths must match the compiled MHA shape")
+        if Q.shape[0] < 1 or K.shape[0] < 128 or K.shape[0] % 128:
+            raise ValueError("MHA requires a positive Q length and a positive, 128-aligned KV length")
         q_tiles = (Q.shape[0] + 127) // 128
         cores = num_blocks if num_blocks is not None else torch.npu.get_device_properties(Q.device.index).cube_core_num
-        split = q_tiles > cores and (Q.shape[0] % 128 != 0 or q_tiles % cores != 0)
-        launch_cores = cores if split or q_tiles >= cores else None
+        if cores < 1:
+            raise ValueError("num_blocks must be positive")
+        # One or two KV tiles save less work than the extra merge costs.
+        split = q_tiles > cores and q_tiles % cores != 0 and K.shape[0] > 256
+        even_static_grid = q_len is not None and q_tiles % cores == 0
+        launch_cores = cores if split or even_static_grid else None
         forward, merge = compile_path(launch_cores, split)
         if merge is None:
             return forward(Q, K, V)
@@ -135,6 +142,7 @@ def run_regression_perf(D_val=128, SEQ_LEN=4096):
     import torch
 
     device = torch.device("npu")
+    assert D_val == 128
     kernel = compile_mha(SEQ_LEN, SEQ_LEN)
 
     torch.manual_seed(42)
